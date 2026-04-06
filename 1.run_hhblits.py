@@ -4,9 +4,9 @@
 Reads genes from CiliaCarta.csv, fetches sequences from UniProt,
 runs hhblits (MSA) + hhsearch (PDB70) for each gene, and stores:
 
-    hhpred_results/<ENSG>.json.gz   — hit list (parsed .hhr)
+    hhpred_results/<ENSG>.json.gz   — hit list (parsed .hhr) [optional]
     hhpred_results/<ENSG>.csv       — same hits as CSV
-    hhpred_results/<job_id>.hhr     — raw hhsearch output
+    hhpred_results/<job_id>.hhr     — raw hhsearch output [optional]
     hhpred_query_proteins.json      — query sequence / UniProt metadata
     hhpred_checkpoint.json          — progress checkpoint (resume-safe)
 
@@ -49,11 +49,37 @@ from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
     Progress,
+    ProgressColumn,
     SpinnerColumn,
+    Task,
     TaskProgressColumn,
     TextColumn,
     TimeElapsedColumn,
+    TimeRemainingColumn,
 )
+from rich.rule import Rule
+from rich.text import Text
+
+
+class MofNCommaColumn(ProgressColumn):
+    """M of N progress column with comma-separated thousands."""
+
+    def render(self, task: Task) -> Text:
+        completed = int(task.completed)
+        total = int(task.total) if task.total is not None else None
+        if total is not None:
+            return Text(f"{completed:,}/{total:,}", style="progress.download")
+        return Text(f"{completed:,}", style="progress.download")
+
+
+class GenesPerSecondColumn(ProgressColumn):
+    """Shows processing speed in genes/s."""
+
+    def render(self, task: Task) -> Text:
+        speed = task.speed
+        if speed is None:
+            return Text("— genes/s", style="progress.data.speed")
+        return Text(f"{speed:.2f} genes/s", style="progress.data.speed")
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -80,23 +106,102 @@ QUERY_INFO_JSON: Path = SCRIPT_DIR / "hhpred_query_proteins.json"
 
 _SYSTEM_CPUS: int = os.cpu_count() or 1
 
-def _total_ram_mb() -> int:
+
+def _total_ram_mb_host() -> int:
     with open("/proc/meminfo") as _f:
         for _line in _f:
             if _line.startswith("MemTotal:"):
                 return int(_line.split()[1]) // 1024
     return 0
 
-_SYSTEM_RAM_MB: int = _total_ram_mb()
+
+def _meminfo_mb(key: str) -> int:
+    with open("/proc/meminfo") as _f:
+        for _line in _f:
+            if _line.startswith(f"{key}:"):
+                return int(_line.split()[1]) // 1024
+    return 0
+
+
+def _read_int_file(path: str) -> int | None:
+    try:
+        raw = Path(path).read_text().strip()
+        if raw.isdigit():
+            return int(raw)
+    except Exception:
+        pass
+    return None
+
+
+def _cgroup_limit_mb() -> int | None:
+    # cgroup v2
+    try:
+        raw = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if raw and raw != "max" and raw.isdigit():
+            limit_bytes = int(raw)
+            if 0 < limit_bytes < (1 << 60):
+                return limit_bytes // (1024 ** 2)
+    except Exception:
+        pass
+
+    # cgroup v1
+    limit_bytes = _read_int_file("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    if limit_bytes is not None and 0 < limit_bytes < (1 << 60):
+        return limit_bytes // (1024 ** 2)
+
+    return None
+
+
+def _cgroup_available_mb() -> int | None:
+    limit_mb = _cgroup_limit_mb()
+    if limit_mb is None:
+        return None
+
+    # cgroup v2
+    current_bytes = _read_int_file("/sys/fs/cgroup/memory.current")
+    if current_bytes is not None:
+        return max(0, limit_mb - (current_bytes // (1024 ** 2)))
+
+    # cgroup v1
+    current_bytes = _read_int_file("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    if current_bytes is not None:
+        return max(0, limit_mb - (current_bytes // (1024 ** 2)))
+
+    return None
+
+
+_HOST_RAM_MB: int = _total_ram_mb_host()
+_CGROUP_LIMIT_MB: int | None = _cgroup_limit_mb()
+_SYSTEM_RAM_MB: int = min(_HOST_RAM_MB, _CGROUP_LIMIT_MB) if _CGROUP_LIMIT_MB else _HOST_RAM_MB
+
+
+def _parse_maxhits(value: str | int | None) -> int | None:
+    """Parse max-hits value, accepting positive ints or 'all'."""
+    if value is None:
+        return None
+    if isinstance(value, int):
+        if value < 1:
+            raise ValueError("max hits must be >= 1")
+        return value
+
+    raw = str(value).strip().lower()
+    if raw in {"all", "none", "unlimited", "*"}:
+        return None
+    n = int(raw)
+    if n < 1:
+        raise ValueError("max hits must be >= 1")
+    return n
 
 HHBLITS_ITERS: int = int(os.getenv("HHBLITS_ITERS", "1"))
-HHSUITE_CPUS: int = min(int(os.getenv("HHSUITE_CPUS", "4")), _SYSTEM_CPUS)
-HHSEARCH_EVALUE: str = os.getenv("HHSEARCH_EVALUE", "1")
-HHSEARCH_MAXHITS: int = int(os.getenv("HHSEARCH_MAXHITS", "500"))
+HHSUITE_CPUS: int = min(int(os.getenv("HHSUITE_CPUS", "1")), _SYSTEM_CPUS)
+HHSEARCH_EVALUE: str = os.getenv("HHSEARCH_EVALUE", "1e-3")
+HHSEARCH_MAXHITS: int | None = _parse_maxhits(os.getenv("HHSEARCH_MAXHITS", "all"))
 HHSUITE_TMPDIR: str = os.getenv("HHSUITE_TMPDIR", "")
 HHSUITE_KEEP_TMP: bool = os.getenv("HHSUITE_KEEP_TMP", "0").strip().lower() in {"1", "true", "yes"}
-JOB_CONCURRENCY: int = max(1, int(os.getenv("HHPRED_JOB_CONCURRENCY", "2")))
-RAM_LIMIT_PCT: float = float(os.getenv("HHSUITE_RAM_LIMIT_PCT", "40"))
+HHPRED_KEEP_JSON: bool = os.getenv("HHPRED_KEEP_JSON", "0").strip().lower() in {"1", "true", "yes"}
+HHPRED_KEEP_HHR: bool = os.getenv("HHPRED_KEEP_HHR", "0").strip().lower() in {"1", "true", "yes"}
+JOB_CONCURRENCY: int = max(1, int(os.getenv("HHPRED_JOB_CONCURRENCY", "1")))
+RAM_LIMIT_FRAC: float = float(os.getenv("HHSUITE_RAM_LIMIT_FRAC", "0.4"))
 
 # ── Database registry ─────────────────────────────────────────────────────────
 # Mirrors the database choices available on https://toolkit.tuebingen.mpg.de/tools/hhpred
@@ -253,20 +358,46 @@ def fetch_protein_info(ensembl_or_uniprot_id: str, timeout: int = 30) -> dict:
 # ── RAM watchdog ──────────────────────────────────────────────────────────────
 
 def _compute_ram_limit_mb() -> int:
-    pct = min(max(RAM_LIMIT_PCT, 0.0), 100.0)
-    return int(_SYSTEM_RAM_MB * pct / 100)
+    frac = min(max(RAM_LIMIT_FRAC, 0.0), 1.0)
+    return int(_SYSTEM_RAM_MB * frac)
 
 
 def _available_ram_mb() -> int:
-    with open("/proc/meminfo") as f:
-        for line in f:
-            if line.startswith("MemAvailable:"):
-                return int(line.split()[1]) // 1024
-    return 0
+    # Match the `top`/`free` "free" column instead of MemAvailable so the
+    # displayed number reflects immediately usable free pages.
+    host_free_mb = _meminfo_mb("MemFree")
+
+    cgroup_available_mb = _cgroup_available_mb()
+    if cgroup_available_mb is None:
+        return host_free_mb
+    return min(host_free_mb, cgroup_available_mb)
+
+
+def _free_ram_pct_now() -> float:
+    if _SYSTEM_RAM_MB <= 0:
+        return 100.0
+    free_mb = max(0, _available_ram_mb())
+    return min(100.0, (100.0 * free_mb) / _SYSTEM_RAM_MB)
+
+
+def _safe_default_ram_frac(free_ram_mb_now: int) -> float:
+    """
+    Suggest a safe default RAM fraction (0..1) for interactive prompt.
+
+    Uses the configured default but caps it to 90% of currently free RAM
+    as a guard against immediate watchdog triggers after launch.
+    """
+    configured = min(max(RAM_LIMIT_FRAC, 0.0), 1.0)
+    if _SYSTEM_RAM_MB <= 0:
+        return configured
+    free_frac = min(1.0, max(0.0, free_ram_mb_now / _SYSTEM_RAM_MB))
+    guarded = 0.90 * free_frac
+    return min(configured, guarded)
 
 
 _RAM_LIMIT_MB: int = _compute_ram_limit_mb()
 _oom_triggered = threading.Event()
+_watchdog_armed = threading.Event()
 _active_procs: list[subprocess.Popen] = []
 _procs_lock = threading.Lock()
 
@@ -274,7 +405,15 @@ _procs_lock = threading.Lock()
 def _ram_watchdog(poll_sec: float = 2.0) -> None:
     while True:
         time.sleep(poll_sec)
-        if _available_ram_mb() < _RAM_LIMIT_MB and not _oom_triggered.is_set():
+        if not _watchdog_armed.is_set() or _oom_triggered.is_set():
+            continue
+
+        with _procs_lock:
+            has_active_jobs = bool(_active_procs)
+        if not has_active_jobs:
+            continue
+
+        if _available_ram_mb() < _RAM_LIMIT_MB:
             _oom_triggered.set()
             print(
                 f"\n[RAM watchdog] Only {_available_ram_mb()} MB free "
@@ -410,12 +549,16 @@ def submit_and_poll_hhpred(
 
         _check_ram(gene)
         t0 = time.time()
+        hhsearch_cmd = [
+            "hhsearch", "-i", a3m, "-d", pdb70, "-o", hhr,
+            "-cpu", str(cpus), "-v", "1",
+            "-e", str(HHSEARCH_EVALUE),
+        ]
+        if HHSEARCH_MAXHITS is not None:
+            hhsearch_cmd.extend(["-Z", str(HHSEARCH_MAXHITS), "-B", str(HHSEARCH_MAXHITS)])
+
         proc = subprocess.Popen(
-            ["hhsearch", "-i", a3m, "-d", pdb70, "-o", hhr,
-             "-cpu", str(cpus), "-v", "1",
-             "-e", str(HHSEARCH_EVALUE),
-             "-Z", str(HHSEARCH_MAXHITS),
-             "-B", str(HHSEARCH_MAXHITS)],
+            hhsearch_cmd,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         with _procs_lock:
@@ -495,8 +638,8 @@ def parse_hhr(text: str) -> list[dict]:
     hits: dict[int, dict] = {}
     in_table = False
     summary_re = re.compile(
-        r'^\s*(\d+)\s(.{30})\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)'
-        r'\s+(\d+)\s+(\d+)-(\d+)\s+(\d+)-(\d+)\((\d+)\)'
+        r'^\s*(\d+)\s+(.{30})\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)'
+        r'\s+(\d+)\s+(\d+)-(\d+)\s+(\d+)-(\d+)\s*\((\d+)\)\s*$'
     )
 
     for line in text.splitlines():
@@ -553,7 +696,7 @@ def parse_hhr(text: str) -> list[dict]:
 # ── Pipeline ──────────────────────────────────────────────────────────────────
 
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-console = Console()
+console = Console(stderr=True)
 
 _HIT_FIELDS = [
     "rank", "accession", "description", "prob", "evalue", "pvalue",
@@ -592,20 +735,23 @@ def fetch_sequences(ensembl_ids: list[str], checkpoint: dict) -> None:
     if not missing:
         return
 
-    console.print(f"[bold cyan]Fetching UniProt sequences[/bold cyan] for {len(missing)} genes …")
+    console.print(f"  [bold cyan]Fetching UniProt sequences[/bold cyan] for [bold]{len(missing):,}[/bold] genes …")
     with ThreadPoolExecutor(max_workers=10) as executor:
         futures = {executor.submit(fetch_protein_info, eid): eid for eid in missing}
         with Progress(
             SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
+            TextColumn("[bold magenta]UniProt[/bold magenta]"),
+            BarColumn(bar_width=30),
+            MofNCommaColumn(),
             TaskProgressColumn(),
-            MofNCompleteColumn(),
+            GenesPerSecondColumn(),
             TimeElapsedColumn(),
+            TextColumn("[dim]eta[/dim]"),
+            TimeRemainingColumn(),
             console=console,
             transient=True,
         ) as progress:
-            task_id = progress.add_task("UniProt", total=len(missing))
+            task_id = progress.add_task("uniprot", total=len(missing))
             for future in as_completed(futures):
                 eid = futures[future]
                 progress.advance(task_id)
@@ -641,13 +787,21 @@ def _run_gene(
         return
 
     try:
-        _, hhr_text, job_id = submit_and_poll_hhpred(eid, seq, status_callback=status_callback)
+        _, hhr_text, job_id = submit_and_poll_hhpred(
+            eid,
+            seq,
+            msa_iters=HHBLITS_ITERS,
+            cpus=HHSUITE_CPUS,
+            status_callback=status_callback,
+        )
         hits = parse_hhr(hhr_text)
 
-        (RESULTS_DIR / f"{job_id}.hhr").write_text(hhr_text)
+        if HHPRED_KEEP_HHR:
+            (RESULTS_DIR / f"{job_id}.hhr").write_text(hhr_text)
 
-        with gzip.open(RESULTS_DIR / f"{eid}.json.gz", "wt", encoding="utf-8") as f:
-            json.dump({"ensembl_id": eid, "hits": hits}, f)
+        if HHPRED_KEEP_JSON:
+            with gzip.open(RESULTS_DIR / f"{eid}.json.gz", "wt", encoding="utf-8") as f:
+                json.dump({"ensembl_id": eid, "hits": hits}, f)
 
         with open(RESULTS_DIR / f"{eid}.csv", "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=_HIT_FIELDS, extrasaction="ignore")
@@ -675,7 +829,7 @@ def run_pipeline(concurrency: int = JOB_CONCURRENCY) -> None:
         sys.exit(1)
 
     genes = load_genes()
-    console.print(f"Loaded [bold]{len(genes)}[/bold] genes from {CILIACARTA_CSV.name}")
+    console.print(f"  [green]✓[/green] Loaded [bold]{len(genes):,}[/bold] genes from {CILIACARTA_CSV.name}")
 
     checkpoint = load_checkpoint()
     fetch_sequences(genes, checkpoint)
@@ -686,11 +840,11 @@ def run_pipeline(concurrency: int = JOB_CONCURRENCY) -> None:
     ]
 
     if not remaining:
-        console.print("[green]All genes already processed.[/green]")
+        console.print("[green]✓[/green] All genes already processed.")
         return
 
     console.print(
-        f"[bold cyan]Processing[/bold cyan] {len(remaining)} genes "
+        f"  [bold cyan]Processing[/bold cyan] [bold]{len(remaining)}[/bold] genes "
         f"([bold]{concurrency}[/bold] concurrent jobs) …"
     )
 
@@ -708,17 +862,24 @@ def run_pipeline(concurrency: int = JOB_CONCURRENCY) -> None:
                 failed_count += 1
 
     checkpoint_lock = threading.Lock()
-    with Progress(
+    progress = Progress(
         SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
+        TextColumn("[bold magenta]HH-suite[/bold magenta]"),
+        BarColumn(bar_width=30),
+        MofNCommaColumn(),
         TaskProgressColumn(),
-        MofNCompleteColumn(),
+        GenesPerSecondColumn(),
         TimeElapsedColumn(),
+        TextColumn("[dim]eta[/dim]"),
+        TimeRemainingColumn(),
+        TextColumn("[dim]{task.fields[status]}[/dim]"),
         console=console,
         transient=False,
-    ) as progress:
-        task_id = progress.add_task("HH-suite", total=len(remaining))
+    )
+    task_id = progress.add_task("hhsuite", total=len(remaining), status="starting…")
+
+    console.print()
+    with progress:
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
             futures = {
                 executor.submit(
@@ -742,15 +903,18 @@ def run_pipeline(concurrency: int = JOB_CONCURRENCY) -> None:
                 with status_lock:
                     progress.update(
                         task_id,
-                        description=(
-                            f"HH-suite  [green]done:{done_count}[/green]"
-                            f"  [red]failed:{failed_count}[/red]"
+                        status=(
+                            f"[green]done {done_count:,}[/green]"
+                            f" | [red]failed {failed_count:,}[/red]"
                         ),
                     )
 
-    console.print("[bold green]Pipeline finished.[/bold green]")
-    if failed_count:
-        console.print(f"[yellow]Completed:[/yellow] {done_count}  [red]Failed:[/red] {failed_count}")
+    console.print()
+    console.print(Rule("[bold green]Pipeline complete[/bold green]"))
+    console.print(
+        f"  [green]✓[/green] done [bold]{done_count:,}[/bold]"
+        + (f"   [red]✗[/red] failed [bold]{failed_count:,}[/bold]" if failed_count else "")
+    )
 
 
 # ── Database management ───────────────────────────────────────────────────────
@@ -966,6 +1130,101 @@ def _prompt_db_choice(label: str, options: dict[str, tuple]) -> str:
         print(f"  Please enter a number between 1 and {len(keys)}.")
 
 
+def _prompt_int_value(label: str, default: int, *, min_value: int | None = None, max_value: int | None = None) -> int:
+    """Prompt user for an integer with bounds and default value."""
+    bounds = []
+    if min_value is not None:
+        bounds.append(f"min {min_value}")
+    if max_value is not None:
+        bounds.append(f"max {max_value}")
+    bounds_text = f" ({', '.join(bounds)})" if bounds else ""
+
+    while True:
+        raw = input(f"  {label}{bounds_text} [default: {default}]: ").strip()
+        if not raw:
+            return default
+        try:
+            value = int(raw)
+        except ValueError:
+            print("  Please enter a valid integer.")
+            continue
+        if min_value is not None and value < min_value:
+            print(f"  Value must be >= {min_value}.")
+            continue
+        if max_value is not None and value > max_value:
+            print(f"  Value must be <= {max_value}.")
+            continue
+        return value
+
+
+def _prompt_float_value(label: str, default: float, *, min_value: float | None = None, max_value: float | None = None) -> float:
+    """Prompt user for a float with bounds and default value."""
+    bounds = []
+    if min_value is not None:
+        bounds.append(f"min {min_value:g}")
+    if max_value is not None:
+        bounds.append(f"max {max_value:g}")
+    bounds_text = f" ({', '.join(bounds)})" if bounds else ""
+
+    while True:
+        raw = input(f"  {label}{bounds_text} [default: {default:g}]: ").strip()
+        if not raw:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            print("  Please enter a valid number.")
+            continue
+        if min_value is not None and value < min_value:
+            print(f"  Value must be >= {min_value:g}.")
+            continue
+        if max_value is not None and value > max_value:
+            print(f"  Value must be <= {max_value:g}.")
+            continue
+        return value
+
+
+def _prompt_positive_float_str(label: str, default: str) -> str:
+    """Prompt user for a positive floating-point value, returning normalized string."""
+    while True:
+        raw = input(f"  {label} [default: {default}]: ").strip()
+        candidate = default if not raw else raw
+        try:
+            value = float(candidate)
+            if value <= 0:
+                print("  Value must be > 0.")
+                continue
+            return f"{value:g}"
+        except ValueError:
+            print("  Please enter a valid positive number (e.g., 1e-3).")
+
+
+def _prompt_max_hits(default: int | None) -> int | None:
+    """Prompt user for max hits, accepting positive int or 'all'."""
+    default_text = "all" if default is None else str(default)
+    while True:
+        raw = input(f"  Max hits (integer or 'all') [default: {default_text}]: ").strip()
+        candidate = default_text if not raw else raw
+        try:
+            return _parse_maxhits(candidate)
+        except Exception:
+            print("  Please enter a positive integer or 'all'.")
+
+
+def _prompt_bool_value(label: str, default: bool) -> bool:
+    """Prompt user for yes/no with boolean default."""
+    default_text = "y" if default else "n"
+    while True:
+        raw = input(f"  {label} [y/n, default: {default_text}]: ").strip().lower()
+        if not raw:
+            return default
+        if raw in {"y", "yes", "1", "true", "t"}:
+            return True
+        if raw in {"n", "no", "0", "false", "f"}:
+            return False
+        print("  Please enter y/yes or n/no.")
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 def _print_config(template_key: str, msa_key: str) -> None:
@@ -983,11 +1242,13 @@ def _print_config(template_key: str, msa_key: str) -> None:
     t.add_row("CPUs per job",   str(HHSUITE_CPUS))
     t.add_row("Concurrency",    str(JOB_CONCURRENCY))
     t.add_row("E-value cutoff", str(HHSEARCH_EVALUE))
-    t.add_row("Max hits",       str(HHSEARCH_MAXHITS))
+    t.add_row("Max hits",       "all" if HHSEARCH_MAXHITS is None else str(HHSEARCH_MAXHITS))
     t.add_row("Results dir",    str(RESULTS_DIR))
     t.add_row("Checkpoint",     str(CHECKPOINT_FILE))
-    t.add_row("RAM limit",      f"{RAM_LIMIT_PCT:.0f}% of total ({_RAM_LIMIT_MB} MB / {_SYSTEM_RAM_MB} MB)")
+    t.add_row("RAM limit",      f"{RAM_LIMIT_FRAC:.3f} of total ({RAM_LIMIT_FRAC*100:.1f}% | {_RAM_LIMIT_MB} MB / {_SYSTEM_RAM_MB} MB)")
     t.add_row("Keep tmp files", str(HHSUITE_KEEP_TMP))
+    t.add_row("Keep JSON",      str(HHPRED_KEEP_JSON))
+    t.add_row("Keep HHR",       str(HHPRED_KEEP_HHR))
 
     console.print()
     console.print(t)
@@ -996,7 +1257,9 @@ def _print_config(template_key: str, msa_key: str) -> None:
 
 def main():
     global ACTIVE_TEMPLATE_DB_DIR, ACTIVE_MSA_DB_DIR, JOB_CONCURRENCY, HHBLITS_ITERS
-    global HHSUITE_CPUS, RAM_LIMIT_PCT, _RAM_LIMIT_MB
+    global HHSUITE_CPUS, RAM_LIMIT_FRAC, _RAM_LIMIT_MB
+    global HHSEARCH_EVALUE, HHSEARCH_MAXHITS, HHSUITE_KEEP_TMP
+    global HHPRED_KEEP_JSON, HHPRED_KEEP_HHR
 
     parser = argparse.ArgumentParser(
         description="Run hhblits+hhsearch for all CiliaCarta genes."
@@ -1014,8 +1277,38 @@ def main():
         help=f"CPU threads per hhblits/hhsearch job (default: {HHSUITE_CPUS}, max: {_SYSTEM_CPUS})",
     )
     parser.add_argument(
-        "--ram-limit-pct", type=float, default=None,
-        help=f"RAM watchdog threshold as %% of total RAM (default: {RAM_LIMIT_PCT:.0f}, range: 0-100)",
+        "--ram-limit-frac", type=float, default=None,
+        help=f"RAM watchdog threshold as fraction of total RAM (0..1). Default: {RAM_LIMIT_FRAC:.3f}",
+    )
+    parser.add_argument(
+        "--evalue", type=str, default=None,
+        help=f"hhsearch E-value cutoff (default: {HHSEARCH_EVALUE})",
+    )
+    parser.add_argument(
+        "--max-hits", type=str, default=None,
+        help=(
+            "Maximum hhsearch hits to keep (positive integer), "
+            "or 'all' for unlimited (default: "
+            f"{'all' if HHSEARCH_MAXHITS is None else HHSEARCH_MAXHITS})"
+        ),
+    )
+    parser.add_argument(
+        "--keep-tmp-files",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=f"Keep temporary HH-suite work directories (default: {HHSUITE_KEEP_TMP})",
+    )
+    parser.add_argument(
+        "--keep-json",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=f"Keep per-gene compressed JSON results (default: {HHPRED_KEEP_JSON})",
+    )
+    parser.add_argument(
+        "--keep-hhr",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=f"Keep raw .hhr output files (default: {HHPRED_KEEP_HHR})",
     )
     parser.add_argument(
         "--template-db",
@@ -1031,38 +1324,155 @@ def main():
     )
     args = parser.parse_args()
 
-    if args.cpus is not None:
-        clamped = min(args.cpus, _SYSTEM_CPUS)
-        if clamped != args.cpus:
-            print(f"Warning: --cpus {args.cpus} exceeds system CPUs ({_SYSTEM_CPUS}), clamped to {clamped}.")
-        HHSUITE_CPUS = clamped
+    console.print(Rule("[bold blue]HHpred Pipeline — CiliaCarta[/bold blue]"))
 
-    if args.ram_limit_pct is not None:
-        clamped = min(max(args.ram_limit_pct, 0.0), 100.0)
-        if clamped != args.ram_limit_pct:
-            print(f"Warning: --ram-limit-pct {args.ram_limit_pct} out of range, clamped to {clamped:.0f}%.")
-        RAM_LIMIT_PCT = clamped
-        _RAM_LIMIT_MB = _compute_ram_limit_mb()
+    console.print("\n[bold]Step 1/4[/bold]  Selecting runtime settings…")
+
+    if args.concurrency is not None:
+        if args.concurrency < 1:
+            console.print(f"[yellow]Warning:[/yellow] --concurrency {args.concurrency} is invalid, clamped to 1.")
+            JOB_CONCURRENCY = 1
+        else:
+            JOB_CONCURRENCY = args.concurrency
+    else:
+        JOB_CONCURRENCY = _prompt_int_value("Concurrency (genes in parallel)", JOB_CONCURRENCY, min_value=1)
+
+    if args.iters is not None:
+        if args.iters < 1:
+            console.print(f"[yellow]Warning:[/yellow] --iters {args.iters} is invalid, clamped to 1.")
+            HHBLITS_ITERS = 1
+        else:
+            HHBLITS_ITERS = args.iters
+    else:
+        HHBLITS_ITERS = _prompt_int_value("hhblits iterations", HHBLITS_ITERS, min_value=1)
+
+    if args.cpus is not None:
+        clamped = min(max(args.cpus, 1), _SYSTEM_CPUS)
+        if clamped != args.cpus:
+            console.print(
+                f"[yellow]Warning:[/yellow] --cpus {args.cpus} out of range, "
+                f"clamped to {clamped} (system CPUs: {_SYSTEM_CPUS})."
+            )
+        HHSUITE_CPUS = clamped
+    else:
+        HHSUITE_CPUS = _prompt_int_value("CPUs per job", HHSUITE_CPUS, min_value=1, max_value=_SYSTEM_CPUS)
+
+    if args.evalue is not None:
+        try:
+            val = float(args.evalue)
+            if val <= 0:
+                raise ValueError
+            HHSEARCH_EVALUE = f"{val:g}"
+        except ValueError:
+            console.print(
+                f"[yellow]Warning:[/yellow] --evalue {args.evalue!r} is invalid; "
+                f"keeping {HHSEARCH_EVALUE}."
+            )
+    else:
+        HHSEARCH_EVALUE = _prompt_positive_float_str("hhsearch E-value cutoff", HHSEARCH_EVALUE)
+
+    if args.max_hits is not None:
+        try:
+            HHSEARCH_MAXHITS = _parse_maxhits(args.max_hits)
+        except Exception:
+            console.print(
+                f"[yellow]Warning:[/yellow] --max-hits {args.max_hits!r} is invalid; "
+                f"keeping {'all' if HHSEARCH_MAXHITS is None else HHSEARCH_MAXHITS}."
+            )
+    else:
+        HHSEARCH_MAXHITS = _prompt_max_hits(HHSEARCH_MAXHITS)
+
+    if args.keep_tmp_files is not None:
+        HHSUITE_KEEP_TMP = bool(args.keep_tmp_files)
+    else:
+        HHSUITE_KEEP_TMP = _prompt_bool_value("Keep temporary files", HHSUITE_KEEP_TMP)
+
+    if args.keep_json is not None:
+        HHPRED_KEEP_JSON = bool(args.keep_json)
+    else:
+        HHPRED_KEEP_JSON = _prompt_bool_value("Keep JSON output files", HHPRED_KEEP_JSON)
+
+    if args.keep_hhr is not None:
+        HHPRED_KEEP_HHR = bool(args.keep_hhr)
+    else:
+        HHPRED_KEEP_HHR = _prompt_bool_value("Keep HHR output files", HHPRED_KEEP_HHR)
+
+    free_ram_mb_now = _available_ram_mb()
+    free_ram_pct_now = _free_ram_pct_now()
+    configured_ram_frac = min(max(RAM_LIMIT_FRAC, 0.0), 1.0)
+    default_ram_frac = _safe_default_ram_frac(free_ram_mb_now)
+    console.print(
+        "  "
+        f"[bold cyan]Current free RAM:[/bold cyan] {free_ram_mb_now:,} MB ({free_ram_mb_now / 1024:.1f} GB) "
+        f"/ {_SYSTEM_RAM_MB:,} MB ({_SYSTEM_RAM_MB / 1024:.1f} GB) "
+        f"([bold]{free_ram_pct_now:.1f}%[/bold] of total is currently free)"
+    )
+    if default_ram_frac < configured_ram_frac:
+        console.print(
+            "  "
+            f"[dim]Default RAM fraction adjusted for safety: {default_ram_frac:.3f} "
+            f"(configured {configured_ram_frac:.3f}).[/dim]"
+        )
+
+    if args.ram_limit_frac is not None:
+        clamped = min(max(args.ram_limit_frac, 0.0), 1.0)
+        if clamped != args.ram_limit_frac:
+            console.print(
+                f"[yellow]Warning:[/yellow] --ram-limit-frac {args.ram_limit_frac} is out of range, "
+                f"clamped to {clamped:.3f} (allowed: 0..1)."
+            )
+        RAM_LIMIT_FRAC = clamped
+    else:
+        RAM_LIMIT_FRAC = _prompt_float_value(
+            "RAM limit (fraction, out of 1)",
+            default_ram_frac,
+            min_value=0.0,
+            max_value=1.0,
+        )
+    _RAM_LIMIT_MB = _compute_ram_limit_mb()
+
+    if _RAM_LIMIT_MB > free_ram_mb_now:
+        console.print(
+            "  "
+            f"[yellow]Warning:[/yellow] RAM limit is {_RAM_LIMIT_MB:,} MB "
+            f"({RAM_LIMIT_FRAC*100:.1f}% of total), above current free RAM ({free_ram_mb_now:,} MB). "
+            "The watchdog may trigger immediately."
+        )
 
     # ── Interactive DB selection (if not specified on CLI) ─────────────────────
+    console.print("\n[bold]Step 2/4[/bold]  Selecting databases…")
     template_key = args.template_db or _prompt_db_choice("template database for hhsearch", TEMPLATE_DBS)
     msa_key      = args.msa_db      or _prompt_db_choice("sequence database for hhblits", MSA_DBS)
+    console.print(f"  [green]✓[/green] Template DB: [bold]{template_key}[/bold]")
+    console.print(f"  [green]✓[/green] MSA DB:      [bold]{msa_key}[/bold]")
 
     # ── Wire chosen DBs into module globals so runner picks them up ────────────
     ACTIVE_TEMPLATE_DB_DIR = TEMPLATE_DBS[template_key][1]
     ACTIVE_MSA_DB_DIR      = MSA_DBS[msa_key][1]
 
-    if args.concurrency is not None:
-        os.environ["HHPRED_JOB_CONCURRENCY"] = str(args.concurrency)
-        JOB_CONCURRENCY = args.concurrency
-
-    if args.iters is not None:
-        os.environ["HHBLITS_ITERS"] = str(args.iters)
-        HHBLITS_ITERS = args.iters
+    os.environ["HHPRED_JOB_CONCURRENCY"] = str(JOB_CONCURRENCY)
+    os.environ["HHBLITS_ITERS"] = str(HHBLITS_ITERS)
+    os.environ["HHSUITE_CPUS"] = str(HHSUITE_CPUS)
+    os.environ["HHSEARCH_EVALUE"] = str(HHSEARCH_EVALUE)
+    os.environ["HHSEARCH_MAXHITS"] = "all" if HHSEARCH_MAXHITS is None else str(HHSEARCH_MAXHITS)
+    os.environ["HHSUITE_KEEP_TMP"] = "1" if HHSUITE_KEEP_TMP else "0"
+    os.environ["HHPRED_KEEP_JSON"] = "1" if HHPRED_KEEP_JSON else "0"
+    os.environ["HHPRED_KEEP_HHR"] = "1" if HHPRED_KEEP_HHR else "0"
+    os.environ["HHSUITE_RAM_LIMIT_FRAC"] = f"{RAM_LIMIT_FRAC:g}"
 
     _print_config(template_key, msa_key)
+
+    console.print("\n[bold]Step 3/4[/bold]  Verifying databases…")
     ensure_databases(template_key, msa_key)
-    run_pipeline()
+    console.print("  [green]✓[/green] Databases ready.")
+
+    # Arm RAM watchdog only after runtime settings are finalized and before
+    # actual HH-suite jobs start.
+    _oom_triggered.clear()
+    _watchdog_armed.set()
+
+    console.print("\n[bold]Step 4/4[/bold]  Running HH-suite pipeline…")
+    run_pipeline(concurrency=JOB_CONCURRENCY)
 
 
 if __name__ == "__main__":
