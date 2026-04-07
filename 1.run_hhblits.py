@@ -4,11 +4,11 @@
 Reads genes from CiliaCarta.csv, fetches sequences from UniProt,
 runs hhblits (MSA) + hhsearch (PDB70) for each gene, and stores:
 
-    hhpred_results/<ENSG>.json.gz   — hit list (parsed .hhr) [optional]
-    hhpred_results/<ENSG>.csv       — same hits as CSV
-    hhpred_results/<job_id>.hhr     — raw hhsearch output [optional]
-    hhpred_query_proteins.json      — query sequence / UniProt metadata
-    hhpred_checkpoint.json          — progress checkpoint (resume-safe)
+    hhpred_results/<ENSG>.json.gz        — hit list (parsed .hhr) [optional]
+    hhpred_results/<job_id>.hhr          — raw hhsearch output [optional]
+    hhpred_query_proteins.json           — query sequence / UniProt metadata
+    hhpred_checkpoint.json               — progress checkpoint (resume-safe)
+    hhblits_combined_results_with_info.pkl — combined annotated DataFrame
 
 Run:
     python 1.run_hhblits.py
@@ -16,7 +16,7 @@ Run:
     python 1.run_hhblits.py --iters 3          # deeper MSA (default is 1)
 
 Outputs used by the next step:
-    → 2.hhblits2pkl.py
+    → 3.uniprot.py
 """
 
 import argparse
@@ -27,6 +27,7 @@ import gzip
 import json
 import math
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -43,6 +44,8 @@ try:
     import requests
 except ImportError:
     requests = None  # type: ignore[assignment]
+
+import pandas as pd
 
 from rich.console import Console
 from rich.progress import (
@@ -90,6 +93,10 @@ SKIP_GENES: set[str] = {"ENSG00000161574"}
 
 UNIREF30_DIR: Path = Path(os.getenv("HHSUITE_UNIREF30_DIR",
                                      str(SCRIPT_DIR / "databases" / "UniRef30")))
+UNIREF50_DIR: Path = Path(os.getenv("HHSUITE_UNIREF50_DIR",
+                                     str(SCRIPT_DIR / "databases" / "UniRef50")))
+UNIREF70_DIR: Path = Path(os.getenv("HHSUITE_UNIREF70_DIR",
+                                     str(SCRIPT_DIR / "databases" / "UniRef70")))
 PDB70_DIR: Path    = Path(os.getenv("HHSUITE_PDB70_DIR",
                                      str(SCRIPT_DIR / "databases" / "pdb70")))
 PFAM_DIR: Path     = Path(os.getenv("HHSUITE_PFAM_DIR",
@@ -103,6 +110,7 @@ ACTIVE_MSA_DB_DIR: Path      = UNIREF30_DIR
 RESULTS_DIR: Path = SCRIPT_DIR / os.getenv("HHPRED_RESULTS_DIR", "hhpred_results")
 CHECKPOINT_FILE: Path = SCRIPT_DIR / "hhpred_checkpoint.json"
 QUERY_INFO_JSON: Path = SCRIPT_DIR / "hhpred_query_proteins.json"
+OUTPUT_PKL: Path = SCRIPT_DIR / "hhblits_combined_results_with_info.pkl"
 
 _SYSTEM_CPUS: int = os.cpu_count() or 1
 
@@ -234,6 +242,18 @@ MSA_DBS: dict[str, tuple[str, Path, str, Path]] = {
         UNIREF30_DIR,
         "https://wwwuser.gwdguser.de/~compbiol/uniclust/2023_02/UniRef30_2023_02_hhsuite.tar.gz",
         SCRIPT_DIR / "UniRef30_2023_02_hhsuite.tar.gz",
+    ),
+    "uniref50": (
+        "UniRef50 — UniProt 50% identity clusters for MSA building (~170 GB)",
+        UNIREF50_DIR,
+        "https://wwwuser.gwdguser.de/~compbiol/data/hhsuite/databases/hhsuite_dbs/uniref50_hhsuite.tar.gz",
+        SCRIPT_DIR / "uniref50_hhsuite.tar.gz",
+    ),
+    "uniref70": (
+        "UniRef70 — UniProt 70% identity clusters for MSA building (~320 GB)",
+        UNIREF70_DIR,
+        "https://wwwuser.gwdguser.de/~compbiol/data/hhsuite/databases/hhsuite_dbs/uniref70_hhsuite.tar.gz",
+        SCRIPT_DIR / "uniref70_hhsuite.tar.gz",
     ),
 }
 
@@ -543,6 +563,23 @@ def submit_and_poll_hhpred(
         if not os.path.exists(a3m) or os.path.getsize(a3m) == 0:
             raise RuntimeError(f"[{gene}] hhblits produced no/empty a3m file")
 
+        # Step 1b: addss.pl — annotate query with predicted secondary structure
+        if status_callback:
+            _emit(status_callback, gene, event="addss_start", job_id=job_id)
+        proc = subprocess.Popen(
+            ["addss.pl", a3m, a3m, "-a3m"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        with _procs_lock:
+            _active_procs.append(proc)
+        try:
+            _, stderr = proc.communicate(timeout=timeout_min * 60)
+        finally:
+            with _procs_lock:
+                _active_procs.remove(proc)
+        if proc.returncode != 0:
+            raise RuntimeError(f"[{gene}] addss.pl failed (exit {proc.returncode}):\n{stderr[-2000:]}")
+
         # Step 2: hhsearch — search PDB70
         if status_callback:
             _emit(status_callback, gene, event="hhsearch_start", job_id=job_id, cpus=cpus)
@@ -625,6 +662,11 @@ def _emit(cb, gene: str, status_code: Any = None, job_id: str | None = None, **p
 def parse_hhr(text: str) -> list[dict]:
     """Parse an .hhr file into a list of hit dicts, sorted by rank."""
 
+    def _split_accession(raw_accession: str) -> tuple[str, str]:
+        accession_version = str(raw_accession or "").strip()
+        accesion = re.sub(r"\.\d+$", "", accession_version)
+        return accession_version, accesion
+
     def _fallback_accession(name_short):
         token = str(name_short or "").strip().split()[0] if str(name_short or "").strip() else ""
         if not token:
@@ -661,7 +703,7 @@ def parse_hhr(text: str) -> list[dict]:
                     "query_start": int(m.group(9)), "query_end": int(m.group(10)),
                     "template_start": int(m.group(11)), "template_end": int(m.group(12)),
                     "template_len": int(m.group(13)),
-                    "accession": "", "description": "", "identities_pct": "", "similarity": "",
+                    "accession_version": "", "accesion": "", "description": "", "identities_pct": "", "similarity": "",
                 }
 
     block_re = re.compile(r'\nNo (\d+)\n')
@@ -672,7 +714,9 @@ def parse_hhr(text: str) -> list[dict]:
         if not name_m:
             continue
         h = hits.setdefault(rank, {"rank": rank})
-        h["accession"]   = name_m.group(1)
+        accession_version, accesion = _split_accession(name_m.group(1))
+        h["accession_version"] = accession_version
+        h["accesion"] = accesion
         h["description"] = name_m.group(2).strip()
         stats_m = re.search(
             r'Probab=(\S+)\s+E-value=(\S+)\s+Score=(\S+)\s+'
@@ -687,8 +731,14 @@ def parse_hhr(text: str) -> list[dict]:
             })
 
     for h in hits.values():
-        if not str(h.get("accession") or "").strip():
-            h["accession"] = _fallback_accession(h.get("name_short"))
+        if not str(h.get("accession_version") or "").strip():
+            fallback = _fallback_accession(h.get("name_short"))
+            accession_version, accesion = _split_accession(fallback)
+            h["accession_version"] = accession_version
+            h["accesion"] = accesion
+        elif not str(h.get("accesion") or "").strip():
+            _, accesion = _split_accession(str(h.get("accession_version") or ""))
+            h["accesion"] = accesion
 
     return sorted(hits.values(), key=lambda x: x["rank"])
 
@@ -698,11 +748,195 @@ def parse_hhr(text: str) -> list[dict]:
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 console = Console(stderr=True)
 
+def _resolve_pdb_to_uniprot(pdb_ids: list[str]) -> dict[str, str]:
+    """Resolve a list of 4-char PDB IDs to UniProt accessions via RCSB REST API.
+
+    Returns a dict mapping pdb_id (uppercase) → first UniProt accession found.
+    PDB IDs that cannot be resolved are omitted from the result.
+    """
+    if not pdb_ids or not requests:
+        return {}
+    mapping: dict[str, str] = {}
+    unique = list(dict.fromkeys(p.upper() for p in pdb_ids if p))
+    console.print(f"  [bold cyan]Resolving {len(unique):,} PDB IDs → UniProt via RCSB…[/bold cyan]")
+    for pdb_id in unique:
+        try:
+            resp = requests.get(
+                f"https://data.rcsb.org/rest/v1/core/entry/{pdb_id.lower()}",
+                timeout=15,
+                headers=_HTTP_HEADERS,
+            )
+            if resp.status_code != 200:
+                continue
+            entity_ids = (
+                resp.json()
+                .get("rcsb_entry_container_identifiers", {})
+                .get("polymer_entity_ids", [])
+            )
+            for eid in entity_ids:
+                r2 = requests.get(
+                    f"https://data.rcsb.org/rest/v1/core/polymer_entity/{pdb_id.lower()}/{eid}",
+                    timeout=15,
+                    headers=_HTTP_HEADERS,
+                )
+                if r2.status_code != 200:
+                    continue
+                uids = (
+                    r2.json()
+                    .get("rcsb_polymer_entity_container_identifiers", {})
+                    .get("uniprot_ids", [])
+                )
+                if uids:
+                    mapping[pdb_id] = uids[0]
+                    break
+        except Exception:
+            pass
+    console.print(f"  [green]✓[/green] Resolved {len(mapping):,} / {len(unique):,} PDB IDs")
+    return mapping
+
+
+def atomic_pickle_dump(obj, path: Path) -> None:
+    tmp = str(path) + ".tmp"
+    with open(tmp, "wb") as f:
+        pickle.dump(obj, f, protocol=4)
+    os.replace(tmp, str(path))
+
+
 _HIT_FIELDS = [
-    "rank", "accession", "description", "prob", "evalue", "pvalue",
+    "query_ensembl_id", "query_uniprot_id",
+    "rank", "accession_version", "accesion", "target_accession_type",
+    "description", "prob", "evalue", "pvalue",
     "score", "ss_score", "cols", "query_start", "query_end",
     "template_start", "template_end", "template_len", "identities_pct", "similarity",
+    "target_uniprot_id",
 ]
+
+# ── RefSeq → UniProt mapping ──────────────────────────────────────────────────
+
+REFSEQ_UNIPROT_URL = (
+    "https://ftp.ncbi.nlm.nih.gov/refseq/uniprotkb/gene_refseq_uniprotkb_collab.gz"
+)
+REFSEQ_UNIPROT_LOCAL: Path = SCRIPT_DIR / "gene_refseq_uniprotkb_collab.gz"
+REFSEQ_UNIPROT_PKL:   Path = SCRIPT_DIR / "gene_refseq_uniprotkb_collab.pkl"
+
+_refseq_to_uniprot: dict[str, list[str]] | None = None  # lazy-loaded
+
+
+def _load_refseq_uniprot_map() -> dict[str, list[str]]:
+    """Load (and cache) a dict mapping RefSeq accession → [UniProt IDs].
+
+    On first use the .gz is parsed and the result is saved as a pickle for
+    faster loading on subsequent runs.
+    """
+    global _refseq_to_uniprot
+    if _refseq_to_uniprot is not None:
+        return _refseq_to_uniprot
+
+    # Fast path: pickle already exists
+    if REFSEQ_UNIPROT_PKL.exists():
+        try:
+            with open(REFSEQ_UNIPROT_PKL, "rb") as fh:
+                _refseq_to_uniprot = pickle.load(fh)
+            console.print(
+                f"  [green]✓[/green] RefSeq→UniProt map loaded from cache "
+                f"({len(_refseq_to_uniprot):,} entries)"
+            )
+            return _refseq_to_uniprot
+        except Exception as exc:
+            console.print(f"  [yellow]Warning:[/yellow] could not load pickle cache, re-parsing: {exc}")
+
+    if not REFSEQ_UNIPROT_LOCAL.exists():
+        console.print(
+            f"  [bold cyan]Downloading RefSeq→UniProt map[/bold cyan] from NCBI …"
+        )
+        try:
+            urllib.request.urlretrieve(REFSEQ_UNIPROT_URL, REFSEQ_UNIPROT_LOCAL)
+            console.print(f"  [green]✓[/green] Downloaded to {REFSEQ_UNIPROT_LOCAL.name}")
+        except Exception as exc:
+            console.print(f"  [yellow]Warning:[/yellow] could not download RefSeq→UniProt map: {exc}")
+            _refseq_to_uniprot = {}
+            return _refseq_to_uniprot
+
+    mapping: dict[str, list[str]] = {}
+    try:
+        with gzip.open(REFSEQ_UNIPROT_LOCAL, "rt", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("#"):
+                    continue
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 2:
+                    continue
+                refseq_acc = parts[0].strip()
+                uniprot_acc = parts[1].strip()
+                if not refseq_acc or not uniprot_acc:
+                    continue
+                # Strip version suffix for the key (e.g. NP_001234.2 → NP_001234)
+                refseq_base = re.sub(r"\.\d+$", "", refseq_acc)
+                mapping.setdefault(refseq_base, [])
+                if uniprot_acc not in mapping[refseq_base]:
+                    mapping[refseq_base].append(uniprot_acc)
+                # Also index with version
+                mapping.setdefault(refseq_acc, [])
+                if uniprot_acc not in mapping[refseq_acc]:
+                    mapping[refseq_acc].append(uniprot_acc)
+    except Exception as exc:
+        console.print(f"  [yellow]Warning:[/yellow] could not parse RefSeq→UniProt map: {exc}")
+        mapping = {}
+
+    _refseq_to_uniprot = mapping
+    console.print(f"  [green]✓[/green] RefSeq→UniProt map loaded ({len(mapping):,} entries)")
+
+    # Save pickle for fast loading on future runs, then remove the .gz
+    try:
+        with open(REFSEQ_UNIPROT_PKL, "wb") as fh:
+            pickle.dump(mapping, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        console.print(f"  [green]✓[/green] Cached to {REFSEQ_UNIPROT_PKL.name}")
+        REFSEQ_UNIPROT_LOCAL.unlink()
+        console.print(f"  [green]✓[/green] Removed {REFSEQ_UNIPROT_LOCAL.name}")
+    except Exception as exc:
+        console.print(f"  [yellow]Warning:[/yellow] could not save pickle cache: {exc}")
+
+    return _refseq_to_uniprot
+
+
+_PDB_CHAIN_RE = re.compile(r'^([0-9][A-Za-z0-9]{3})_([A-Za-z0-9]+)$')
+_REFSEQ_RE    = re.compile(r'^(NP|XP|WP|YP)_', re.IGNORECASE)
+_PFAM_RE      = re.compile(r'^PF\d+', re.IGNORECASE)
+
+
+def _classify_and_resolve_accession(accesion: str, refseq_map: dict[str, list[str]]) -> tuple[str, str, list[str]]:
+    """
+    Given a raw accession string return (clean_accession, kind, uniprot_ids).
+
+    kind:        'pdb' | 'refseq' | 'pfam' | 'uniprot' | 'other'
+    clean_accession: PDB accession without chain (e.g. '9IJJ' from '9IJJ_4J'),
+                     or the original accession for other types.
+    uniprot_ids: list of resolved UniProt IDs (empty for pdb/pfam/other).
+    """
+    acc = str(accesion or "").strip()
+    if not acc:
+        return acc, "other", []
+
+    # PDB STRUCTURE_CHAIN → keep only structure ID
+    pdb_m = _PDB_CHAIN_RE.match(acc)
+    if pdb_m:
+        return pdb_m.group(1).upper(), "pdb", []
+
+    # RefSeq NP / XP
+    if _REFSEQ_RE.match(acc):
+        base = re.sub(r"\.\d+$", "", acc)
+        ids = refseq_map.get(base) or refseq_map.get(acc) or []
+        return acc, "refseq", ids
+
+    # Pfam PF…
+    if _PFAM_RE.match(acc):
+        return acc, "pfam", []
+
+    # Already a UniProt accession
+    if is_uniprot_accession(acc):
+        return acc, "uniprot", [acc]
+
+    return acc, "other", []
 
 
 def load_genes(csv_path: Path = CILIACARTA_CSV) -> list[str]:
@@ -774,18 +1008,22 @@ def fetch_sequences(ensembl_ids: list[str], checkpoint: dict) -> None:
 def _run_gene(
     eid: str,
     seq: str,
+    query_uniprot_id: str,
     checkpoint: dict,
     lock: threading.Lock,
+    refseq_map: dict[str, list[str]],
     status_callback=None,
-) -> None:
+) -> bool:
+    """Run HH-suite for one gene. Returns True if any Pfam hits were found."""
     if not seq:
         with lock:
             checkpoint["processed"][eid] = {"status": "FAILED", "error": "No sequence"}
             save_checkpoint(checkpoint)
         if status_callback:
             status_callback({"gene": eid, "event": "failed", "error": "No sequence"})
-        return
+        return False
 
+    has_pfam = False
     try:
         _, hhr_text, job_id = submit_and_poll_hhpred(
             eid,
@@ -796,6 +1034,25 @@ def _run_gene(
         )
         hits = parse_hhr(hhr_text)
 
+        # Annotate each hit with ensembl/uniprot ids, clean accession, kind
+        for h in hits:
+            h["query_ensembl_id"] = eid
+            h["query_uniprot_id"] = query_uniprot_id
+            clean_acc, kind, uniprot_ids = _classify_and_resolve_accession(
+                h.get("accesion", ""), refseq_map
+            )
+            h["accesion"] = clean_acc
+            if kind == "pdb":
+                av = str(h.get("accession_version") or "")
+                pdb_m = _PDB_CHAIN_RE.match(av)
+                if pdb_m:
+                    h["accession_version"] = pdb_m.group(1).upper()
+            if kind == "pfam":
+                has_pfam = True
+            h["target_accession_type"] = kind
+            # Store first UniProt ID (PDB hits resolved later in bulk)
+            h["target_uniprot_id"] = uniprot_ids[0] if uniprot_ids else None
+
         if HHPRED_KEEP_HHR:
             (RESULTS_DIR / f"{job_id}.hhr").write_text(hhr_text)
 
@@ -803,10 +1060,7 @@ def _run_gene(
             with gzip.open(RESULTS_DIR / f"{eid}.json.gz", "wt", encoding="utf-8") as f:
                 json.dump({"ensembl_id": eid, "hits": hits}, f)
 
-        with open(RESULTS_DIR / f"{eid}.csv", "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=_HIT_FIELDS, extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(hits)
+        atomic_pickle_dump(hits, RESULTS_DIR / f"{eid}.pkl")
 
         with lock:
             checkpoint["processed"][eid] = {"status": "COMPLETE", "job_id": job_id}
@@ -815,12 +1069,16 @@ def _run_gene(
         if status_callback:
             status_callback({"gene": eid, "event": "complete", "job_id": job_id, "hits": len(hits)})
 
+        return has_pfam, hits
+
     except Exception as exc:
         with lock:
             checkpoint["processed"][eid] = {"status": "FAILED", "error": str(exc)}
             save_checkpoint(checkpoint)
         if status_callback:
             status_callback({"gene": eid, "event": "failed", "error": str(exc)})
+
+    return has_pfam, []
 
 
 def run_pipeline(concurrency: int = JOB_CONCURRENCY) -> None:
@@ -839,24 +1097,42 @@ def run_pipeline(concurrency: int = JOB_CONCURRENCY) -> None:
         if checkpoint["processed"].get(eid, {}).get("status") != "COMPLETE"
     ]
 
+    # Load hits from per-gene pkls saved in previous (interrupted) runs
+    all_hits: list[dict] = []
+    for eid in genes:
+        if checkpoint["processed"].get(eid, {}).get("status") == "COMPLETE":
+            gene_pkl = RESULTS_DIR / f"{eid}.pkl"
+            if gene_pkl.exists():
+                try:
+                    with open(gene_pkl, "rb") as fh:
+                        all_hits.extend(pickle.load(fh))
+                except Exception as exc:
+                    console.print(f"  [yellow]Warning:[/yellow] could not load {gene_pkl.name}: {exc}")
+
     if not remaining:
         console.print("[green]✓[/green] All genes already processed.")
-        return
+        if OUTPUT_PKL.exists() and not any(RESULTS_DIR.glob("*.pkl")):
+            console.print(f"  [dim]{OUTPUT_PKL.name} already exists.[/dim]")
+            return
 
     console.print(
         f"  [bold cyan]Processing[/bold cyan] [bold]{len(remaining)}[/bold] genes "
         f"([bold]{concurrency}[/bold] concurrent jobs) …"
     )
 
+    # Load RefSeq→UniProt map once (downloads if not present)
+    refseq_map = _load_refseq_uniprot_map()
+
     status_lock = threading.Lock()
     done_count = 0
     failed_count = 0
+    any_pfam = False
 
     def on_status(payload: dict) -> None:
         nonlocal done_count, failed_count
         event = str(payload.get("event", "status"))
         with status_lock:
-            if event in {"done", "complete"}:
+            if event == "complete":
                 done_count += 1
             elif event == "failed":
                 failed_count += 1
@@ -886,8 +1162,10 @@ def run_pipeline(concurrency: int = JOB_CONCURRENCY) -> None:
                     _run_gene,
                     eid,
                     checkpoint["query_info"].get(eid, {}).get("canonical_sequence", ""),
+                    checkpoint["query_info"].get(eid, {}).get("query_uniprot_id", ""),
                     checkpoint,
                     checkpoint_lock,
+                    refseq_map,
                     on_status,
                 ): eid
                 for eid in remaining
@@ -896,17 +1174,19 @@ def run_pipeline(concurrency: int = JOB_CONCURRENCY) -> None:
             for future in as_completed(futures):
                 eid = futures[future]
                 try:
-                    future.result()
+                    gene_had_pfam, hits = future.result()
+                    if gene_had_pfam:
+                        with status_lock:
+                            any_pfam = True
+                    with status_lock:
+                        all_hits.extend(hits)
                 except Exception as exc:  # safety net
                     on_status({"gene": eid, "event": "failed", "error": str(exc)})
                 progress.advance(task_id)
                 with status_lock:
                     progress.update(
                         task_id,
-                        status=(
-                            f"[green]done {done_count:,}[/green]"
-                            f" | [red]failed {failed_count:,}[/red]"
-                        ),
+                        status=f"[red]failed {failed_count:,}[/red]",
                     )
 
     console.print()
@@ -915,6 +1195,67 @@ def run_pipeline(concurrency: int = JOB_CONCURRENCY) -> None:
         f"  [green]✓[/green] done [bold]{done_count:,}[/bold]"
         + (f"   [red]✗[/red] failed [bold]{failed_count:,}[/bold]" if failed_count else "")
     )
+    if any_pfam:
+        console.print(
+            "[yellow]Note:[/yellow] Some hits have Pfam (PF…) accessions. "
+            "Pfam accessions are not mapped to UniProt IDs and are stored as-is. "
+            "[bold]3.uniprot.py cannot be used for Pfam-based hits.[/bold]"
+        )
+
+    # ── Build combined pkl (merge new hits with any existing pkl) ─────────────
+    query_info = checkpoint.get("query_info", {})
+    for h in all_hits:
+        qinfo = query_info.get(h.get("query_ensembl_id", ""), {})
+        h.setdefault("query_gene_name", qinfo.get("gene_name", ""))
+        h.setdefault("query_canonical_sequence", qinfo.get("canonical_sequence", ""))
+
+    new_df = pd.DataFrame(all_hits) if all_hits else pd.DataFrame()
+
+    # Load existing pkl and drop rows for genes we just re-processed
+    if OUTPUT_PKL.exists():
+        try:
+            existing_df = pd.read_pickle(str(OUTPUT_PKL))
+            if not new_df.empty and "query_ensembl_id" in existing_df.columns:
+                new_eids = set(new_df["query_ensembl_id"].unique())
+                existing_df = existing_df[~existing_df["query_ensembl_id"].isin(new_eids)]
+            df = pd.concat([existing_df, new_df], ignore_index=True) if not new_df.empty else existing_df
+        except Exception as exc:
+            console.print(f"  [yellow]Warning:[/yellow] could not load existing pkl ({exc}); using new hits only.")
+            df = new_df
+    else:
+        df = new_df
+
+    if df.empty:
+        console.print("[yellow]No hits to save.[/yellow]")
+        return
+
+    # ── Resolve PDB → UniProt for rows still missing a target_uniprot_id ──────
+    pdb_mask = (df.get("target_accession_type") == "pdb") & df["target_uniprot_id"].isna()
+    pdb_ids = list(df.loc[pdb_mask, "accesion"].dropna().unique()) if pdb_mask.any() else []
+    if pdb_ids:
+        pdb_uniprot = _resolve_pdb_to_uniprot(pdb_ids)
+        df.loc[pdb_mask, "target_uniprot_id"] = df.loc[pdb_mask, "accesion"].map(
+            lambda a: pdb_uniprot.get(str(a).upper())
+        )
+
+    ordered = [c for c in _HIT_FIELDS if c in df.columns]
+    extras = [c for c in df.columns if c not in _HIT_FIELDS]
+    df = df[ordered + extras]
+
+    atomic_pickle_dump(df, OUTPUT_PKL)
+    console.print(f"  [green]✓[/green] Saved [bold]{len(df):,}[/bold] rows → {OUTPUT_PKL.name}")
+
+    # ── Clean up per-gene pkls and results dir ────────────────────────────────
+    for gene_pkl in RESULTS_DIR.glob("*.pkl"):
+        try:
+            gene_pkl.unlink()
+        except Exception as exc:
+            console.print(f"  [yellow]Warning:[/yellow] could not delete {gene_pkl.name}: {exc}")
+    try:
+        RESULTS_DIR.rmdir()  # only removes if empty
+        console.print(f"  [green]✓[/green] Removed {RESULTS_DIR.name}/")
+    except OSError:
+        pass  # not empty (e.g. .hhr or .json.gz files kept), leave it
 
 
 # ── Database management ───────────────────────────────────────────────────────
